@@ -38,7 +38,7 @@ function wordText(run){let out='';for(const n of run.childNodes){if(n.nodeType!=
 const colIndex=s=>{let n=0;for(const c of String(s).match(/^[A-Z]+/i)?.[0].toUpperCase()||'')n=n*26+c.charCodeAt(0)-64;return n};
 function colLabel(n){let s='';for(;n>0;n=Math.floor((n-1)/26))s=String.fromCharCode(65+(n-1)%26)+s;return s}
 function open(body,name,typ,blob,url){
- let active=true,loadingTask=null,renderTask=null,doc=null;const extraUrls=[],ext=name.split('.').pop().toLowerCase();
+ let active=true,loadingTask=null,renderTask=null,doc=null,passwordProtected=false;const extraUrls=[],ext=name.split('.').pop().toLowerCase();
  const session={dispose(){active=false;try{renderTask?.cancel()}catch{};if(loadingTask)Promise.resolve(loadingTask.destroy()).catch(()=>{});extraUrls.forEach(u=>URL.revokeObjectURL(u))}};
  const live=()=>active,reset=()=>{if(live())body.replaceChildren()};
  function status(msg,error=false){if(!active)return;reset();body.append(el('div','viewerstatus'+(error?' error':''),msg))}
@@ -46,12 +46,13 @@ function open(body,name,typ,blob,url){
  function layout(){reset();const bar=el('div','viewerbar'),scroll=el('div','viewerscroll');body.append(bar,scroll);return {bar,scroll}}
  async function pdf(){
    status('PDFを読み込み中…');
-   const p=await import('./vendor/pdf/pdf.min.mjs');if(!live())return;
-   p.GlobalWorkerOptions.workerSrc=new URL('./vendor/pdf/pdf.worker.min.mjs',document.baseURI).href;
-   const asset=folder=>new URL('vendor/pdf/'+folder+'/',document.baseURI).href;
+   let runtime;
+   try{runtime=await (await import('./pdf-runtime-v8.js')).loadPDFRuntime()}
+   catch(cause){throw Object.assign(Error('PDF閲覧機能の読み込みに失敗しました。オンラインでアプリを更新し、設定でオフライン準備完了を確認してください。'),{name:'PDFRuntimeError',cause})}
+   if(!live())return;
    const data=await blob.arrayBuffer();if(!live())return;
-   loadingTask=p.getDocument({data,cMapUrl:asset('cmaps'),cMapPacked:true,standardFontDataUrl:asset('standard_fonts'),wasmUrl:asset('wasm'),iccUrl:asset('iccs'),isEvalSupported:false,enableXfa:false,useSystemFonts:true,disableFontFace:false});
-   loadingTask.onPassword=()=>{status('パスワードで保護されたPDFは、このビューアでは表示できません。必要時のみ保存して対応アプリで開いてください。',true);loadingTask.destroy().catch(()=>{})};
+   loadingTask=runtime.engine.getDocument({...runtime.options,data});
+   loadingTask.onPassword=()=>{loadingTask.destroy().catch(()=>{});if(live())status('パスワード付きPDFはアプリ内表示に対応していません。元ファイルは保持されています。',true);passwordProtected=true};
    doc=await loadingTask.promise;if(!live())return;
    const {bar,scroll}=layout();let pageNo=1,zoom=1,seq=0;
    const prev=button('前へ',()=>go(pageNo-1)),next=button('次へ',()=>go(pageNo+1));
@@ -66,9 +67,10 @@ function open(body,name,typ,blob,url){
    async function draw(){const k=++seq;try{try{renderTask?.cancel()}catch{};renderTask=null;prev.disabled=pageNo===1;next.disabled=pageNo===doc.numPages;pageInput.value=String(pageNo);label.textContent=Math.round(zoom*100)+'%';
      sheet.replaceChildren(el('div','viewerstatus','表示中…'));const page=await doc.getPage(pageNo);if(!live()||k!==seq)return;
      const base=page.getViewport({scale:1});const width=Math.max(200,scroll.clientWidth-32);const scale=Math.min(6,width/base.width*zoom);const vp=page.getViewport({scale});
-     const dpr=Math.min(devicePixelRatio||1,2,Math.sqrt(10000000/(vp.width*vp.height)));const canvas=el('canvas');canvas.width=Math.max(1,Math.round(vp.width*dpr));canvas.height=Math.max(1,Math.round(vp.height*dpr));canvas.style.width=vp.width+'px';canvas.style.height=vp.height+'px';canvas.setAttribute('aria-label','PDF '+pageNo+'ページ');sheet.replaceChildren(canvas);
-     renderTask=page.render({canvas,canvasContext:canvas.getContext('2d',{alpha:false}),viewport:vp,transform:[dpr,0,0,dpr,0,0],background:'#ffffff'});await renderTask.promise;
-   }catch(e){if(live()&&k===seq&&e?.name!=='RenderingCancelledException')sheet.replaceChildren(el('div','viewerstatus error','PDFのページを表示できません。別のページを試してください。'))}}
+     const dpr=Math.min(devicePixelRatio||1,1.5,Math.sqrt(5000000/(vp.width*vp.height)));const canvas=el('canvas');canvas.width=Math.max(1,Math.round(vp.width*dpr));canvas.height=Math.max(1,Math.round(vp.height*dpr));canvas.style.width=vp.width+'px';canvas.style.height=vp.height+'px';canvas.setAttribute('aria-label','PDF '+pageNo+'ページ');sheet.replaceChildren(canvas);
+     const context=canvas.getContext('2d',{alpha:false});if(!context)throw Error('Canvas unavailable');
+     renderTask=page.render({canvas,canvasContext:context,viewport:vp,transform:[dpr,0,0,dpr,0,0],background:'#ffffff'});await renderTask.promise;
+   }catch(e){if(live()&&k===seq&&e?.name!=='RenderingCancelledException'){console.warn('TPV PDF render:',e);sheet.replaceChildren(el('div','viewerstatus error','PDFのページ描画に失敗しました。縮小や別ページを試してください。登録データはそのままです。'),button('再試行',draw))}}}
    function go(n){pageNo=Math.min(doc.numPages,Math.max(1,Math.trunc(n)||pageNo));scroll.scrollTop=0;scroll.scrollLeft=0;draw()}
    function setZoom(v){zoom=Math.min(4,Math.max(.5,v));draw()}
    draw()
@@ -113,7 +115,19 @@ function open(body,name,typ,blob,url){
   else if(typ==='IMG'&&ext!=='svg'&&blob.type!=='image/svg+xml'){const {bar,scroll}=layout();const image=el('img','viewerimage');image.src=url;image.alt=name;const zoom=button('拡大 / 元に戻す',()=>image.classList.toggle('zoomed'));bar.append(zoom);scroll.append(image);image.onerror=()=>status('この画像形式を表示できません。',true)}
   else if(typ==='TXT'||ext==='csv'){const {bar,scroll}=layout();bar.hidden=true;const txt=await blob.slice(0,2000000).text();if(!live())return;scroll.append(el('pre','',txt));if(blob.size>2000000)note('先頭2MBを表示しています。全体は必要時のみ保存してください。')}
   else status('この形式はアプリ内表示に対応していません。旧形式（.doc・.xls）などは、PDF・.docx・.xlsxに変換して登録するとアプリ内で閲覧できます。必要な場合のみ保存してください。');
-  }catch(e){if(live())status((typ==='PDF'?'PDFを表示できません。':'ファイルを表示できません。')+' '+(e?.name==='PasswordException'?'パスワード付きPDFは非対応です。':'ファイル形式や端末の空き容量をご確認ください。')+' 必要時のみ保存できます。',true)}
+  }catch(e){if(live()&&!passwordProtected){
+    console.warn('TPV viewer:',e);
+    let msg;
+    if(e?.name==='PDFRuntimeError')msg=e.message;
+    else if(e?.name==='PasswordException')msg='パスワード付きPDFはアプリ内表示に対応していません。';
+    else if(e?.name==='InvalidPDFException')msg='PDF形式を読み取れません。元ファイルが正常に開けるか確認してください。';
+    else if(e?.name==='NotReadableError')msg='保存済みファイルを読み取れませんでした。';
+    else if(typ==='PDF'&&/worker|module|version|import|fetch/i.test(e?.message||''))msg='PDF閲覧機能を起動できませんでした。オンラインで更新し、アプリを開き直してください。';
+    else if(typ==='PDF')msg='PDF表示処理に失敗しました。ブラウザの更新またはアプリの再起動を試してください。';
+    else msg='ファイルを表示できません。形式やブラウザの対応状況を確認してください。';
+    status(msg+' 登録データは削除されていません。',true);
+    body.append(button('再試行',async()=>{if(loadingTask){try{await loadingTask.destroy()}catch{}loadingTask=null}if(live())run()}));
+  }}
  }
  run();return session
 }
